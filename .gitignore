@@ -1,0 +1,11 @@
+build/
+fastthumb
+fastthumb.exe
+*.o
+*.obj
+*.bgra
+*.meta
+*.cmd
+*.tmp
+*.part
+.DS_Store

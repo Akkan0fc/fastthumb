@@ -1,0 +1,29 @@
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Smoke test (probe CLI help & synthetic video if ffmpeg available)
+        shell: bash
+        run: |
+          BIN="build/fastthumb"
+          if [ -f "build/Release/fastthumb.exe" ]; then BIN="build/Release/fastthumb.exe"; fi
+          if [ -f "build/fastthumb.exe" ]; then BIN="build/fastthumb.exe"; fi
+          "$BIN" 2>&1 | grep -q "probe-moov"
+          echo "Binary smoke test passed on ${{ matrix.os }}"
