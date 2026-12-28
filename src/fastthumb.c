@@ -51,7 +51,6 @@
 #  include <dlfcn.h>
 #  include <fcntl.h>
 #  include <poll.h>
-#  include <signal.h>
 #  include <sys/stat.h>
 #  include <sys/types.h>
 #  include <sys/wait.h>
@@ -61,6 +60,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -464,16 +464,22 @@ static bool dav1d_init(Dav1dAPI *d) {
     d->handle = ft_dlopen_dav1d();
     if (!d->handle) return false;
 
-    d->default_settings = ft_dlsym(d->handle, "dav1d_default_settings");
-    d->open = ft_dlsym(d->handle, "dav1d_open");
-    d->close = ft_dlsym(d->handle, "dav1d_close");
-    d->send_data = ft_dlsym(d->handle, "dav1d_send_data");
-    d->get_picture = ft_dlsym(d->handle, "dav1d_get_picture");
-    d->picture_unref = ft_dlsym(d->handle, "dav1d_picture_unref");
-    d->data_unref = ft_dlsym(d->handle, "dav1d_data_unref");
-    d->data_wrap = ft_dlsym(d->handle, "dav1d_data_wrap");
-    d->flush = ft_dlsym(d->handle, "dav1d_flush");
-    d->version_api = ft_dlsym(d->handle, "dav1d_version_api");
+#define LOAD_DAV1D_SYM(dst, h, name) do { \
+    void *_sym_p = ft_dlsym((h), (name)); \
+    memcpy(&(dst), &_sym_p, sizeof(dst)); \
+} while (0)
+
+    LOAD_DAV1D_SYM(d->default_settings, d->handle, "dav1d_default_settings");
+    LOAD_DAV1D_SYM(d->open, d->handle, "dav1d_open");
+    LOAD_DAV1D_SYM(d->close, d->handle, "dav1d_close");
+    LOAD_DAV1D_SYM(d->send_data, d->handle, "dav1d_send_data");
+    LOAD_DAV1D_SYM(d->get_picture, d->handle, "dav1d_get_picture");
+    LOAD_DAV1D_SYM(d->picture_unref, d->handle, "dav1d_picture_unref");
+    LOAD_DAV1D_SYM(d->data_unref, d->handle, "dav1d_data_unref");
+    LOAD_DAV1D_SYM(d->data_wrap, d->handle, "dav1d_data_wrap");
+    LOAD_DAV1D_SYM(d->flush, d->handle, "dav1d_flush");
+    LOAD_DAV1D_SYM(d->version_api, d->handle, "dav1d_version_api");
+#undef LOAD_DAV1D_SYM
 
     if (!d->default_settings || !d->open || !d->close || !d->send_data ||
         !d->get_picture || !d->picture_unref || !d->data_unref ||
