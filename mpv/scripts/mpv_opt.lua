@@ -23,6 +23,7 @@ local options = {
     max_cache_gib = 20,
     auto_switch = true,
     auto_remux = false,
+    relaunch_on_swap = true,   -- spawn a fresh mpv on MKV swap to release fragmented MP4 arenas
     local_demuxer_max_mib = 24,
     local_demuxer_back_mib = 8,
     hotkey = "Alt+m",
@@ -154,6 +155,12 @@ local function target_mkv_path(src)
     return utils.join_path(dir, stem .. ".mkv")
 end
 
+local function resolve_mpv_bin()
+    local fe = mp.get_property_native("user-data/frontend/process-path")
+    if fe and fe ~= "" and exists_file(fe) then return fe end
+    return is_windows and "mpv.exe" or "mpv"
+end
+
 local function swap_to_mkv(src, dst)
     if full_path() ~= src then return end
     local pos = mp.get_property_number("time-pos", 0) or 0
@@ -162,6 +169,31 @@ local function swap_to_mkv(src, dst)
     local vol = mp.get_property_number("volume", 100) or 100
     local aid = mp.get_property("aid", "auto")
     local sid = mp.get_property("sid", "auto")
+
+    if options.relaunch_on_swap then
+        local args = {
+            resolve_mpv_bin(),
+            string.format("--start=%.3f", pos),
+            paused and "--pause=yes" or "--pause=no",
+            string.format("--speed=%.3f", speed),
+            string.format("--volume=%.2f", vol),
+            "--aid=" .. tostring(aid),
+            "--sid=" .. tostring(sid),
+            dst,
+        }
+        local ok, res = pcall(mp.command_native, {
+            name = "subprocess",
+            playback_only = false,
+            detach = true,
+            args = args,
+        })
+        if ok and res and (res.error_string == nil or res.error_string == "") then
+            osd("Relaunching fresh mpv on MKV (reclaiming MP4 arenas)...", 2)
+            mp.add_timeout(0.15, function() mp.commandv("quit") end)
+            return
+        end
+    end
+
     mp.commandv("loadfile", dst, "replace", -1,
         string.format("start=%.3f,pause=%s,speed=%.3f,volume=%.2f,aid=%s,sid=%s",
             pos, paused and "yes" or "no", speed, vol, tostring(aid), tostring(sid)))
@@ -233,15 +265,7 @@ local function run_remux(src)
             prune_cache()
         end
         if full_path() == src then
-            local pos = mp.get_property_number("time-pos", 0) or 0
-            local paused = mp.get_property_bool("pause", false)
-            local speed = mp.get_property_number("speed", 1) or 1
-            local vol = mp.get_property_number("volume", 100) or 100
-            local aid = mp.get_property("aid", "auto")
-            local sid = mp.get_property("sid", "auto")
-            mp.commandv("loadfile", dst, "replace", -1,
-                string.format("start=%.3f,pause=%s,speed=%.3f,volume=%.2f,aid=%s,sid=%s",
-                    pos, paused and "yes" or "no", speed, vol, tostring(aid), tostring(sid)))
+            swap_to_mkv(src, dst)
         end
         osd(string.format("MKV ready in %.1fs (%+.1f MiB disk)", dt, delta_mib), 4)
     end

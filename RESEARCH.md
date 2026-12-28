@@ -133,4 +133,34 @@ flowchart LR
 
 ### Note on `libdav1d` Runtime ABI
 
-`fastthumb` checks `(dav1d_version_api() >> 16) == 7` (dav1d 1.x API) before calling into `libdav1d`. If `libdav1d` is absent or has a different major API version, it automatically falls back to `ffmpeg -threads 1` with zero errors.
+`fastthumb` checks `(dav1d_version_api() >> 16) == 7` (dav1d 1.x API) before calling into `libdav1d`. If `libdav1d` is absent or has a different major API version, it logs a diagnostic warning and automatically falls back to `ffmpeg -threads 1` with zero crashes. Rebuild with `-DFASTTHUMB_SYSTEM_DAV1D=ON` / `make SYSTEM_DAV1D=1` (requires `dav1d` headers) for header-matched ABI safety across future major versions.
+
+## 8. Long-Session Memory Growth Investigation (4h 49m → 6h 19m)
+
+After running `mpv` (PID `84905`) for nearly 5 hours on the 11h 43m AV1 MP4, `RssAnon` grew from ~518 MiB (28m baseline) to **724.8 MiB** (`1,061 MiB` VmRSS, `870 MiB` PSS) at `04:49:11`, then **730.9 MiB** at `05:34:33`.
+
+### What was verified clean
+- **`fastthumb`:** **5.60 MiB PSS / 7.84 MiB RSS / 4.80 MiB Private Dirty / 1 thread** when hovering; auto-exits to **0 MiB** when idle (`lua/thumbfast` used only **0.96s CPU** across 4h 49m).
+- **In-place MP4 → MKV swap (`Alt+m` at `18:41`):** freed all three MP4 `AVIndexEntry` `mmap` blocks (`59.4 + 50.1 + 31.0 = 140.4 MiB`) and dropped `RssAnon` from **730.9 MiB → 495.6 MiB (−235.3 MiB)**. However, **~360 MiB remained pinned** inside `0x7fde...` glibc arenas compared to **135.6 MiB** on a fresh `mpv` opening the same MKV.
+
+### Controlled A/B Test Matrix (`mpv 0.41.0`, `ffmpeg 8.1.3`, `libplacebo 7.360.1`, `nvidia 620.85.02`)
+
+| Test | Δ `RssAnon` | Verdict |
+|---|---:|---|
+| `vo=null` H.264 MKV, `hwdec=no`, `cache=no`, `seek=no` | **+4,716 kB / 36s** | Grows even with no GPU/scripts/audio |
+| `gpu-next+vk+hwdec=nvdec` H.264 MKV | **+404 kB / 36s** | **11.7× lower** than `hwdec=no` |
+| `gpu-next+vk+uosc(windowed)` vs `uosc(never)` | +2,144 vs +2,212 kB / 24s | **`uosc` ruled out** |
+| `gpu-next+vk` default vs `__GL_4718a5=0` | +1,972 vs +2,348 kB / 24s | **NVIDIA profiler flag ruled out** |
+| `gpu-next+vk` vs `gpu-next+opengl` | +1,972 vs **+10,804 kB / 24s** | **OpenGL 5.5× worse than Vulkan** |
+| `gpu-next+vk` vs `vo=gpu+vk` (AV1 MP4) | +788 vs +1,140 kB / 36s | **`libplacebo` ruled out** |
+| `MALLOC_ARENA_MAX=2` (full config, pipewire, MKV/MP4) | **+15.5 / +14.7 MiB / 60s** | **Ruled out** (still jumped with 1–2 arenas) |
+| IPC `demuxer-cache-state` during `+19.1 MiB` jump | `fw-bytes` 95–350 KiB flat | **Demuxer cache ruled out** |
+| `ffmpeg` pure Opus decode (60s / 600s / 3,600s) | 372.8 / 374.9 / 374.1 MiB | **FFmpeg Opus decode flat** |
+| `mpv --no-audio` (AV1 MP4/MKV, all 3 runs) | **+244 to +284 kB** (flat after warmup) | **Audio-enabled playback triggers bursty jumps** |
+| `mpv --no-video --ao=null --load-scripts=no --no-sub` | **+332–352 kB** (flat after t=34s) | Flat when both scripts & subs disabled |
+| `mpv --no-video --ao=null` with `mpris.so` only | +340 kB (flat, **+123 MiB baseline**) | Flat, though `mpris.so` adds ~123 MiB & ~777 ms |
+
+### What we fixed vs what remains upstream
+- **Applied:** `mpv_opt.lua` now defaults to `relaunch_on_swap=yes` — when switching MP4 → MKV (`Alt+m` or `auto_switch`), it spawns a fresh `mpv` at the exact timestamp/state and quits the old process, reclaiming the ~360 MiB of fragmented arenas that `loadfile replace` leaves pinned inside glibc.
+- **Not applied (disproved by A/B tests):** `MALLOC_ARENA_MAX=2`, `__GL_4718a5=0`, `gpu-api=opengl`, and disabling `uosc` `progress=windowed` did not stop the bursty growth.
+- **Upstream caveat:** Bursty `+0.9–19.5 MiB` `RssAnon` jumps still occur sporadically in `mpv 0.41.0` during real-time playback with audio enabled (even with `--no-config --cache=no --demuxer-seekable-cache=no`), and were not reproduced in `ffmpeg` standalone. Keeping `hwdec=nvdec` (or platform equivalent) and relaunching on MKV swap are the highest-impact local mitigations.

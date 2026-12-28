@@ -105,6 +105,7 @@ Both scripts install:
 | `mode` | `sibling` | `sibling` (`<name>.mkv` next to source), `cache` (OS cache dir with LRU), or `replace` (verify duration, replace original) |
 | `max_cache_gib` | `20` | LRU disk cap when `mode=cache` |
 | `auto_switch` | `yes` | Automatically switch to existing optimized `.mkv` on load |
+| `relaunch_on_swap` | `yes` | Spawn a fresh `mpv` when swapping MP4 → MKV so fragmented MP4 glibc arenas (~200–360 MiB) are returned to the OS |
 | `auto_remux` | `no` | Automatically remux heavy MP4s in background (default prompts for `Alt+m`) |
 | `local_demuxer_max_mib` / `local_demuxer_back_mib` | `24` / `8` | Compact demuxer cache caps for local files (network untouched) |
 | `hotkey` | `Alt+m` | Hotkey to trigger lossless MKV remux & hot-swap |
