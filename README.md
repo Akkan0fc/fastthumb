@@ -8,8 +8,8 @@ Built after diagnosing why playing an 11h 43m 1080p60 AV1 MP4 consumed **948 MiB
 
 - **~58x less RAM than upstream `thumbfast`:** **5.56 MiB PSS** active (MP4) / **5.39 MiB PSS** active (MKV) vs **322.1 MiB PSS** — and **0 MiB idle** (auto-exits after inactivity).
 - **1 thread, zero shell wrappers:** no child `mpv`, no `bash`, no `tail -f`, no `socat`.
-- **Sparse on-disk indexing:** reads MP4/MOV/M4V (`stss` + checkpointed `stsc`/`stsz`/`stco`/`co64`) and MKV/WebM (`Info`/`Tracks`/`SeekHead`/`Cues`) via `pread`/`OVERLAPPED` without loading millions of sample entries into RAM.
-- **Direct `libdav1d` AV1 decoding (optional runtime `dlopen`/`LoadLibrary`):** 1 thread, no in-loop filters, no film grain, adaptive 1–4 tap box-averaged YUV (8/10/12-bit, I400/I420/I422/I444) → BGRA scaler.
+- **Sparse on-disk indexing:** reads MP4/MOV/M4V (`stss` + checkpointed `stts` & `stsc` + on-demand `stsz`/`stco`/`co64`) and MKV/WebM (`Info`/`Tracks`/`SeekHead`/`Cues`) via `pread`/`OVERLAPPED` — O(log N) seeks even on long VFR MP4s without loading millions of sample entries into RAM.
+- **Direct `libdav1d` AV1 decoding:** uses runtime `dlopen`/`LoadLibrary` targeting API major 7 by default (zero `-devel` headers needed, logs a warning if missing or mismatched and falls back to `ffmpeg -threads 1`), **or** pass `-DFASTTHUMB_SYSTEM_DAV1D=ON` / `make SYSTEM_DAV1D=1` to link against system `<dav1d/dav1d.h>` headers for ABI safety across future `libdav1d` major versions (e.g. v8+).
 - **All formats & codecs covered:**
   - MP4/MOV/M4V: `av01` (direct `libdav1d`), `avc1`/`avc3` (H.264), `hvc1`/`hev1` (HEVC), `vp09`, `vp08` (sparse single-keyframe extraction piped to `ffmpeg -threads 1`).
   - MKV/WebM: `V_AV1` (direct `libdav1d`), `V_VP9`/`V_VP8` (sparse Cluster keyframe piped to `ffmpeg -threads 1`), H.264/HEVC/other (passes parsed dimensions/PAR to `ffmpeg -threads 1`).
@@ -112,6 +112,7 @@ Both scripts install:
 ## CLI Usage
 
 ```text
+fastthumb --info
 fastthumb --probe-moov <file>
 fastthumb --oneshot <file> <sec> <max_w> <max_h> <out.bgra>
 fastthumb --daemon <parent_pid> <cmd_file> <out.bgra> <out.meta> <idle_sec> [cache_entries]

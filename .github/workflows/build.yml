@@ -27,4 +27,5 @@ jobs:
           if [ -f "build/fastthumb.exe" ]; then BIN="build/fastthumb.exe"; fi
           OUT="$("$BIN" 2>&1 || true)"
           echo "$OUT" | grep -q "probe-moov"
+          "$BIN" --info
           echo "Binary smoke test passed on ${{ matrix.os }}"

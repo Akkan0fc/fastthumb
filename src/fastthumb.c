@@ -345,7 +345,58 @@ static inline int clamp_u8(int v) {
     return v < 0 ? 0 : (v > 255 ? 255 : v);
 }
 
-/* ---------------- libdav1d ABI (API 7.x / dav1d 1.x) ---------------- */
+/* ---------------- libdav1d ABI (system header OR runtime dlopen API 7.x) ---------------- */
+
+#if defined(FASTTHUMB_USE_SYSTEM_DAV1D)
+#  include <dav1d/dav1d.h>
+
+typedef struct Dav1dAPI {
+    Dav1dContext *ctx;
+    bool ready;
+} Dav1dAPI;
+
+static void dav1d_free_cb(const uint8_t *buf, void *cookie) {
+    (void)cookie;
+    free((void *)buf);
+}
+
+static bool dav1d_init(Dav1dAPI *d) {
+    memset(d, 0, sizeof(*d));
+    Dav1dSettings s;
+    dav1d_default_settings(&s);
+    s.n_threads = 1;
+    s.max_frame_delay = 1;
+    s.apply_grain = 0;
+    s.all_layers = 0;
+    s.output_invisible_frames = 0;
+    s.inloop_filters = DAV1D_INLOOPFILTER_NONE;
+    s.decode_frame_type = DAV1D_DECODEFRAMETYPE_ALL;
+    s.logger.callback = NULL;
+    int rc = dav1d_open(&d->ctx, &s);
+    if (rc < 0 || !d->ctx) {
+        fprintf(stderr, "fastthumb: dav1d_open failed (%d); falling back to ffmpeg -threads 1\n", rc);
+        d->ctx = NULL;
+        return false;
+    }
+    d->ready = true;
+    return true;
+}
+
+static void dav1d_destroy(Dav1dAPI *d) {
+    if (d->ctx) dav1d_close(&d->ctx);
+    memset(d, 0, sizeof(*d));
+}
+
+#  define FT_DAV1D_SEND(d, in)       dav1d_send_data((d)->ctx, (in))
+#  define FT_DAV1D_GET(d, out)       dav1d_get_picture((d)->ctx, (out))
+#  define FT_DAV1D_PIC_UNREF(d, p)   dav1d_picture_unref((p))
+#  define FT_DAV1D_DATA_UNREF(d, p)  dav1d_data_unref((p))
+#  define FT_DAV1D_DATA_WRAP(d, b, ptr, sz, cb, ck) dav1d_data_wrap((b), (ptr), (sz), (cb), (ck))
+#  define FT_DAV1D_FLUSH(d)          dav1d_flush((d)->ctx)
+#  define FT_DAV1D_MODE              "system-headers"
+#  define FT_DAV1D_VER_API()         dav1d_version_api()
+
+#else /* Runtime dlopen/LoadLibrary (zero -devel headers required; targets API major 7) */
 
 typedef struct Dav1dRef Dav1dRef;
 typedef struct Dav1dContext Dav1dContext;
@@ -462,7 +513,10 @@ static void dav1d_free_cb(const uint8_t *buf, void *cookie) {
 static bool dav1d_init(Dav1dAPI *d) {
     memset(d, 0, sizeof(*d));
     d->handle = ft_dlopen_dav1d();
-    if (!d->handle) return false;
+    if (!d->handle) {
+        fprintf(stderr, "fastthumb: libdav1d runtime library not found; falling back to ffmpeg -threads 1\n");
+        return false;
+    }
 
 #define LOAD_DAV1D_SYM(dst, h, name) do { \
     void *_sym_p = ft_dlsym((h), (name)); \
@@ -484,12 +538,20 @@ static bool dav1d_init(Dav1dAPI *d) {
     if (!d->default_settings || !d->open || !d->close || !d->send_data ||
         !d->get_picture || !d->picture_unref || !d->data_unref ||
         !d->data_wrap || !d->flush || !d->version_api) {
+        fprintf(stderr, "fastthumb: libdav1d missing expected symbols; falling back to ffmpeg -threads 1\n");
         ft_dlclose(d->handle);
         d->handle = NULL;
         return false;
     }
 
-    if ((d->version_api() >> 16) != 7) {
+    unsigned api = d->version_api();
+    unsigned api_major = api >> 16;
+    if (api_major != 7) {
+        fprintf(stderr,
+                "fastthumb: libdav1d API v%u.%u found (dlopen path expects v7.x); "
+                "falling back to ffmpeg -threads 1. Rebuild with -DFASTTHUMB_SYSTEM_DAV1D=ON "
+                "(requires dav1d headers) for direct decode.\n",
+                api_major, (api >> 8) & 0xffu);
         ft_dlclose(d->handle);
         d->handle = NULL;
         return false;
@@ -507,7 +569,9 @@ static bool dav1d_init(Dav1dAPI *d) {
     s.decode_frame_type = 0; /* ALL: handles hidden keyframes + show_existing_frame */
     s.logger.callback = NULL;
 
-    if (d->open(&d->ctx, &s) < 0 || !d->ctx) {
+    int rc = d->open(&d->ctx, &s);
+    if (rc < 0 || !d->ctx) {
+        fprintf(stderr, "fastthumb: dav1d_open failed (%d); falling back to ffmpeg -threads 1\n", rc);
         ft_dlclose(d->handle);
         d->handle = NULL;
         return false;
@@ -520,6 +584,17 @@ static void dav1d_destroy(Dav1dAPI *d) {
     if (d->handle) ft_dlclose(d->handle);
     memset(d, 0, sizeof(*d));
 }
+
+#  define FT_DAV1D_SEND(d, in)       (d)->send_data((d)->ctx, (in))
+#  define FT_DAV1D_GET(d, out)       (d)->get_picture((d)->ctx, (out))
+#  define FT_DAV1D_PIC_UNREF(d, p)   (d)->picture_unref((p))
+#  define FT_DAV1D_DATA_UNREF(d, p)  (d)->data_unref((p))
+#  define FT_DAV1D_DATA_WRAP(d, b, ptr, sz, cb, ck) (d)->data_wrap((b), (ptr), (sz), (cb), (ck))
+#  define FT_DAV1D_FLUSH(d)          (d)->flush((d)->ctx)
+#  define FT_DAV1D_MODE              "dlopen-v7"
+#  define FT_DAV1D_VER_API(d)        (d)->version_api()
+
+#endif /* FASTTHUMB_USE_SYSTEM_DAV1D */
 
 /* ---------------- YUV -> BGRA box-average scaler ---------------- */
 
@@ -683,6 +758,12 @@ typedef struct SttsEntry {
     uint32_t delta;
 } SttsEntry;
 
+typedef struct SttsCheckpoint {
+    uint32_t entry_idx;
+    uint64_t start_ts;
+    uint64_t start_sample;
+} SttsCheckpoint;
+
 typedef struct StscCheckpoint {
     uint32_t entry_idx;
     uint32_t first_chunk;
@@ -708,6 +789,8 @@ typedef struct Mp4Index {
 
     SttsEntry *stts;
     uint32_t stts_count;
+    SttsCheckpoint *stts_cp;
+    uint32_t stts_cp_count;
     uint64_t stts_off;
     uint32_t stts_total_entries;
 
@@ -730,11 +813,13 @@ typedef struct Mp4Index {
 } Mp4Index;
 
 #define STSC_CP_STRIDE 2048
+#define STTS_CP_STRIDE 1024
 
 static void mp4_free(Mp4Index *m) {
     ft_close(m->fd);
     free(m->codec_cfg);
     free(m->stts);
+    free(m->stts_cp);
     free(m->stss);
     free(m->stsc_cp);
     memset(m, 0, sizeof(*m));
@@ -896,6 +981,54 @@ static bool mp4_build_stsc_checkpoints(Mp4Index *m) {
     return ok && m->stsc_cp_count > 0;
 }
 
+static bool mp4_build_stts_checkpoints(Mp4Index *m) {
+    if (m->stts_total_entries <= STTS_CP_STRIDE || m->stts_total_entries > 50000000u)
+        return true;
+    uint32_t cap = (m->stts_total_entries / STTS_CP_STRIDE) + 2;
+    m->stts_cp = (SttsCheckpoint *)malloc((size_t)cap * sizeof(SttsCheckpoint));
+    if (!m->stts_cp) return false;
+    m->stts_cp_count = 0;
+
+    const uint32_t BATCH_MAX = 8192; /* 8192 * 8 = 64 KiB read buffer */
+    uint8_t *buf = (uint8_t *)malloc((size_t)BATCH_MAX * 8);
+    if (!buf) { free(m->stts_cp); m->stts_cp = NULL; return false; }
+
+    uint64_t cur_ts = 0, cur_sample = 1;
+    uint32_t idx = 0;
+    bool ok = true;
+    while (idx < m->stts_total_entries) {
+        uint32_t batch = m->stts_total_entries - idx;
+        if (batch > BATCH_MAX) batch = BATCH_MAX;
+        size_t bytes = (size_t)batch * 8;
+        if (pread_full(m->fd, buf, bytes, m->stts_off + (uint64_t)idx * 8) != (int64_t)bytes) {
+            ok = false;
+            break;
+        }
+        for (uint32_t j = 0; j < batch; j++) {
+            uint32_t cur_idx = idx + j;
+            if (cur_idx % STTS_CP_STRIDE == 0 && m->stts_cp_count < cap) {
+                m->stts_cp[m->stts_cp_count].entry_idx = cur_idx;
+                m->stts_cp[m->stts_cp_count].start_ts = cur_ts;
+                m->stts_cp[m->stts_cp_count].start_sample = cur_sample;
+                m->stts_cp_count++;
+            }
+            uint32_t cnt = be32(buf + j * 8);
+            uint32_t delta = be32(buf + j * 8 + 4);
+            cur_ts += (uint64_t)cnt * (uint64_t)delta;
+            cur_sample += cnt;
+        }
+        idx += batch;
+    }
+    free(buf);
+    if (!ok || m->stts_cp_count == 0) {
+        free(m->stts_cp);
+        m->stts_cp = NULL;
+        m->stts_cp_count = 0;
+        return false;
+    }
+    return true;
+}
+
 static bool mp4_parse_stbl(Mp4Index *m, uint64_t start, uint64_t end) {
     uint64_t pos = start;
     while (pos + 8 <= end) {
@@ -910,20 +1043,22 @@ static bool mp4_parse_stbl(Mp4Index *m, uint64_t start, uint64_t end) {
             uint8_t h[8];
             if (pread_full(m->fd, h, 8, ds) == 8) {
                 uint32_t cnt = be32(h + 4);
-                m->stts_off = ds + 8;
-                m->stts_total_entries = cnt;
-                if (cnt > 0 && cnt <= 16384 && dl >= 8 + (uint64_t)cnt * 8) {
-                    free(m->stts);
-                    m->stts = (SttsEntry *)malloc((size_t)cnt * sizeof(SttsEntry));
-                    uint8_t *raw = (uint8_t *)malloc((size_t)cnt * 8);
-                    if (m->stts && raw && pread_full(m->fd, raw, (size_t)cnt * 8, ds + 8) == (int64_t)((size_t)cnt * 8)) {
-                        for (uint32_t i = 0; i < cnt; i++) {
-                            m->stts[i].count = be32(raw + i * 8);
-                            m->stts[i].delta = be32(raw + i * 8 + 4);
+                if (dl >= 8 + (uint64_t)cnt * 8) {
+                    m->stts_off = ds + 8;
+                    m->stts_total_entries = cnt;
+                    if (cnt > 0 && cnt <= STTS_CP_STRIDE) {
+                        free(m->stts);
+                        m->stts = (SttsEntry *)malloc((size_t)cnt * sizeof(SttsEntry));
+                        uint8_t *raw = (uint8_t *)malloc((size_t)cnt * 8);
+                        if (m->stts && raw && pread_full(m->fd, raw, (size_t)cnt * 8, ds + 8) == (int64_t)((size_t)cnt * 8)) {
+                            for (uint32_t i = 0; i < cnt; i++) {
+                                m->stts[i].count = be32(raw + i * 8);
+                                m->stts[i].delta = be32(raw + i * 8 + 4);
+                            }
+                            m->stts_count = cnt;
                         }
-                        m->stts_count = cnt;
+                        free(raw);
                     }
-                    free(raw);
                 }
             }
         } else if (strcmp(t, "stss") == 0 && dl >= 8) {
@@ -1043,7 +1178,8 @@ static bool mp4_parse_trak(Mp4Index *m, uint64_t start, uint64_t end) {
     if (!is_video || stbl_s == 0) return false;
     /* Reset per-track fields before parsing */
     free(m->codec_cfg); m->codec_cfg = NULL; m->codec_cfg_len = 0;
-    free(m->stts); m->stts = NULL; m->stts_count = 0;
+    free(m->stts); m->stts = NULL; m->stts_count = 0; m->stts_total_entries = 0; m->stts_off = 0;
+    free(m->stts_cp); m->stts_cp = NULL; m->stts_cp_count = 0;
     free(m->stss); m->stss = NULL; m->stss_count = 0; m->has_stss = false;
     free(m->stsc_cp); m->stsc_cp = NULL; m->stsc_cp_count = 0;
     m->codec = CODEC_NONE;
@@ -1055,6 +1191,8 @@ static bool mp4_parse_trak(Mp4Index *m, uint64_t start, uint64_t end) {
     mp4_parse_stbl(m, stbl_s, stbl_e);
     /* Skip 1-frame cover-art/poster tracks and unknown codecs when looking for the video track */
     if (m->stsc_count == 0 || m->stsz_count <= 1 || m->chunk_off_count == 0)
+        return false;
+    if (!mp4_build_stts_checkpoints(m))
         return false;
     return mp4_build_stsc_checkpoints(m);
 }
@@ -1117,10 +1255,27 @@ static uint32_t mp4_time_to_sample(const Mp4Index *m, double sec) {
         }
         return m->stsz_count;
     }
-    uint8_t buf[8 * 256];
+    /* O(log K) binary search over sparse stts checkpoints + <= 8 KiB bounded disk read */
+    uint32_t start_idx = 0;
     uint64_t cur_ts = 0, cur_sample = 1;
-    for (uint32_t idx = 0; idx < m->stts_total_entries; ) {
-        uint32_t batch = m->stts_total_entries - idx;
+    uint32_t limit = m->stts_total_entries;
+    if (m->stts_cp_count > 0) {
+        uint32_t lo = 0, hi = m->stts_cp_count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (m->stts_cp[mid].start_ts <= target) lo = mid + 1;
+            else hi = mid;
+        }
+        uint32_t ci = lo > 0 ? lo - 1 : 0;
+        start_idx = m->stts_cp[ci].entry_idx;
+        cur_ts = m->stts_cp[ci].start_ts;
+        cur_sample = m->stts_cp[ci].start_sample;
+        limit = start_idx + STTS_CP_STRIDE;
+        if (limit > m->stts_total_entries) limit = m->stts_total_entries;
+    }
+    uint8_t buf[8 * 256];
+    for (uint32_t idx = start_idx; idx < limit; ) {
+        uint32_t batch = limit - idx;
         if (batch > 256) batch = 256;
         if (pread_full(m->fd, buf, (size_t)batch * 8, m->stts_off + (uint64_t)idx * 8) != (int64_t)((size_t)batch * 8))
             break;
@@ -1618,7 +1773,7 @@ static uint8_t *decode_av1_packet(Dav1dAPI *d, const uint8_t *cfg, size_t cfg_le
                                   const uint8_t *pkt, uint32_t pkt_len,
                                   const FrameTransform *tf, int *res_w, int *res_h) {
     if (!d->ctx || !pkt || pkt_len == 0) return NULL;
-    d->flush(d->ctx);
+    FT_DAV1D_FLUSH(d);
 
     size_t total = cfg_len + pkt_len;
     uint8_t *buf = (uint8_t *)malloc(total);
@@ -1628,34 +1783,34 @@ static uint8_t *decode_av1_packet(Dav1dAPI *d, const uint8_t *cfg, size_t cfg_le
 
     Dav1dData data;
     memset(&data, 0, sizeof(data));
-    if (d->data_wrap(&data, buf, total, dav1d_free_cb, NULL) < 0) {
+    if (FT_DAV1D_DATA_WRAP(d, &data, buf, total, dav1d_free_cb, NULL) < 0) {
         free(buf); return NULL;
     }
 
     Dav1dPicture pic;
     memset(&pic, 0, sizeof(pic));
     bool got = false;
-    int rc = d->send_data(d->ctx, &data);
+    int rc = FT_DAV1D_SEND(d, &data);
     if (rc == 0 || rc == -EAGAIN) {
-        if (d->get_picture(d->ctx, &pic) == 0) {
+        if (FT_DAV1D_GET(d, &pic) == 0) {
             got = true;
         } else {
             for (int tries = 0; tries < 8; tries++) {
                 Dav1dData empty;
                 memset(&empty, 0, sizeof(empty));
-                if (d->get_picture(d->ctx, &pic) == 0) { got = true; break; }
-                d->send_data(d->ctx, &empty);
+                if (FT_DAV1D_GET(d, &pic) == 0) { got = true; break; }
+                FT_DAV1D_SEND(d, &empty);
             }
         }
     }
-    if (data.ref) d->data_unref(&data);
+    if (data.ref) FT_DAV1D_DATA_UNREF(d, &data);
 
     uint8_t *bgra = NULL;
     if (got) {
         bgra = scale_dav1d_to_bgra(&pic, tf, res_w, res_h);
-        d->picture_unref(&pic);
+        FT_DAV1D_PIC_UNREF(d, &pic);
     }
-    d->flush(d->ctx);
+    FT_DAV1D_FLUSH(d);
     return bgra;
 }
 
@@ -2386,6 +2541,21 @@ static int run_daemon(ft_pid parent_pid, const char *cmd_path,
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--info") == 0) {
+        Dav1dAPI d;
+        bool ok = dav1d_init(&d);
+#if defined(FASTTHUMB_USE_SYSTEM_DAV1D)
+        unsigned api = FT_DAV1D_VER_API();
+        printf("dav1d_mode=%s dav1d_ready=%d dav1d_api=%u.%u\n",
+               FT_DAV1D_MODE, ok ? 1 : 0, api >> 16, (api >> 8) & 0xffu);
+#else
+        unsigned api = ok ? FT_DAV1D_VER_API(&d) : 0;
+        printf("dav1d_mode=%s dav1d_ready=%d dav1d_api=%u.%u\n",
+               FT_DAV1D_MODE, ok ? 1 : 0, api >> 16, (api >> 8) & 0xffu);
+#endif
+        dav1d_destroy(&d);
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[1], "--probe-moov") == 0) {
         return cmd_probe_moov(argv[2]);
     }
@@ -2416,6 +2586,7 @@ int main(int argc, char **argv) {
 
     fprintf(stderr,
             "Usage:\n"
+            "  fastthumb --info\n"
             "  fastthumb --probe-moov <file>\n"
             "  fastthumb --oneshot <file> <sec> <max_w> <max_h> <out.bgra>\n"
             "  fastthumb --daemon <parent_pid> <cmd_file> <out.bgra> <out.meta> <idle_sec> [cache_entries]\n");

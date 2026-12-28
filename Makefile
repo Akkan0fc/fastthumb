@@ -1,8 +1,14 @@
-CC      ?= cc
-CFLAGS  ?= -O2 -Wall -Wextra -std=c11
-LDFLAGS ?= -ldl -lm
-PREFIX  ?= $(HOME)/.local
-MPV_DIR ?= $(HOME)/.config/mpv
+CC           ?= cc
+CFLAGS       ?= -O2 -Wall -Wextra -std=c11
+LDFLAGS      ?= -ldl -lm
+PREFIX       ?= $(HOME)/.local
+MPV_DIR      ?= $(HOME)/.config/mpv
+SYSTEM_DAV1D ?= 0
+
+ifeq ($(SYSTEM_DAV1D),1)
+CFLAGS  += -DFASTTHUMB_USE_SYSTEM_DAV1D=1 $(shell pkg-config --cflags dav1d)
+LDFLAGS += $(shell pkg-config --libs dav1d)
+endif
 
 .PHONY: all install install-mpv clean
 

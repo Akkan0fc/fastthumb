@@ -89,6 +89,7 @@ local real_w, real_h = nil, nil
 local last_real_w, last_real_h = nil, nil
 
 local show_thumbnail = false
+local overlay_active = false
 local x, y, last_x, last_y = nil, nil, nil, nil
 local script_name = nil
 
@@ -182,15 +183,51 @@ local function send_info(w, h)
     mp.command_native_async({ "script-message", "thumbfast-info", json }, function() end)
 end
 
+local win_move_atomic = nil
+if is_windows then
+    local ok, ffi = pcall(require, "ffi")
+    if ok and ffi then
+        pcall(ffi.cdef, [[
+            int __stdcall MultiByteToWideChar(unsigned int CodePage, unsigned long dwFlags,
+                const char *lpMultiByteStr, int cbMultiByte, wchar_t *lpWideCharStr, int cchWideChar);
+            int __stdcall MoveFileExW(const wchar_t *lpExistingFileName,
+                const wchar_t *lpNewFileName, unsigned long dwFlags);
+            void __stdcall Sleep(unsigned long dwMilliseconds);
+        ]])
+        local function to_wide(s)
+            local n = ffi.C.MultiByteToWideChar(65001, 0, s, -1, nil, 0)
+            if n <= 0 then return nil end
+            local buf = ffi.new("wchar_t[?]", n)
+            ffi.C.MultiByteToWideChar(65001, 0, s, -1, buf, n)
+            return buf
+        end
+        win_move_atomic = function(src, dst)
+            local ws, wd = to_wide(src), to_wide(dst)
+            if not ws or not wd then return false end
+            -- MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8)
+            for attempt = 1, 3 do
+                if ffi.C.MoveFileExW(ws, wd, 9) ~= 0 then return true end
+                if attempt < 3 then ffi.C.Sleep(2) end
+            end
+            return false
+        end
+    end
+end
+
 local function draw(w, h, script)
     if not w or not h or not show_thumbnail then return end
     if x ~= nil and y ~= nil then
         local sw = scale_factor ~= 1 and (w * scale_factor) or nil
         local sh = scale_factor ~= 1 and (h * scale_factor) or nil
+        overlay_active = true
         mp.command_native_async({
             "overlay-add", options.overlay_id, x, y, bgra_path, 0, "bgra", w, h, 4 * w, sw, sh
         }, function() end)
     elseif script then
+        if overlay_active then
+            overlay_active = false
+            mp.command_native_async({ "overlay-remove", options.overlay_id }, function() end)
+        end
         local json = utils.format_json({
             width = w, height = h, scale_factor = scale_factor,
             x = x, y = y, socket = cmd_path, thumbnail = bgra_path,
@@ -201,14 +238,25 @@ local function draw(w, h, script)
 end
 
 local function write_cmd(line)
+    if is_windows and not win_move_atomic then
+        -- Non-LuaJIT fallback: overwrite in place rather than deleting cmd_path first
+        local f = io.open(cmd_path, "wb")
+        if not f then return false end
+        f:write(line)
+        f:close()
+        return true
+    end
     local tmp = cmd_path .. ".tmp"
     local f = io.open(tmp, "wb")
     if not f then return false end
     f:write(line)
     f:close()
-    if is_windows then os.remove(cmd_path) end
-    os.rename(tmp, cmd_path)
-    return true
+    if is_windows then
+        local ok = win_move_atomic(tmp, cmd_path)
+        if not ok then os.remove(tmp) end
+        return ok
+    end
+    return os.rename(tmp, cmd_path) == true
 end
 
 local function ensure_daemon()
@@ -280,8 +328,11 @@ local function clear()
     last_seek_time = nil
     show_thumbnail = false
     last_x, last_y = nil, nil
-    if script_name then return end
-    mp.command_native_async({ "overlay-remove", options.overlay_id }, function() end)
+    script_name = nil
+    if overlay_active then
+        overlay_active = false
+        mp.command_native_async({ "overlay-remove", options.overlay_id }, function() end)
+    end
 end
 
 local function thumb(time, r_x, r_y, script)
